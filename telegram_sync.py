@@ -79,64 +79,69 @@ def main():
     end = os.environ.get("TO_DATE") or "9999-99-99"
     max_files = int(os.environ.get("MAX_FILES") or 20)
     deadline = time.time() + 4.5 * 3600
-    group = os.environ["TG_GROUP"].strip()
-    group = int(group) if group.lstrip("-").isdigit() else group
+    groups = [g.strip() for g in os.environ["TG_GROUP"].split(",") if g.strip()]
+    groups = [int(g) if g.lstrip("-").isdigit() else g for g in groups]
     gem = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
     with TelegramClient(StringSession(os.environ["TG_SESSION"]), int(os.environ["TG_API_ID"]),
                         os.environ["TG_API_HASH"]) as tg, tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         tg.get_dialogs()  # needed to find private groups by ID
-        entity = tg.get_entity(group)
-        if getattr(entity, "noforwards", False):
+        entities = [tg.get_entity(g) for g in groups]
+        if any(getattr(e, "noforwards", False) for e in entities):
             raise SystemExit("This group restricts saving content. Ask the admin to allow it.")
         state = load_state(tg, folder)
         records, fails = state["records"], state["fails"]
         new, errors_in_row = [], 0
 
-        for msg in tg.iter_messages(entity, reverse=True):
-            if len(new) >= max_files or time.time() > deadline or errors_in_row >= 5:
-                break
-            if not msg.file or msg.sticker or msg.gif or msg.noforwards:
-                continue
-            mime = msg.file.mime_type or ""
-            if not (mime.startswith(("image/", "video/")) or mime == "application/pdf"):
-                continue
-            sent = msg.fwd_from.date if msg.fwd_from else msg.date  # original date if forwarded
-            day = sent.astimezone(IST).date().isoformat()
-            key = str(msg.id)
-            if not (start <= day <= end) or key in records or fails.get(key, 0) >= 3:
-                continue
-            ext = (msg.file.ext or "").lower()
-            if not mime.startswith("video/") and ext not in cat.TYPES:
-                continue
-            if (msg.file.size or 0) > 2_000_000_000:
-                print(f"Message {key}: over 2 GB, skipped")
-                continue
-            path = folder / f"msg{key}{ext or '.mp4'}"
-            try:
-                tg.download_media(msg, file=str(path))
-                record = analyse(gem, path, mime)
-                record["day"] = day
-                company = cat.clean(record.get("company"))
-                printed = record.get("company_evidence") == "printed"
-                known = {cat.company_key(cat.clean(r.get("company"))) for r in records.values() if r.get("thumb")}
-                if (not company or record.get("category") in ("formula", "note", "other")
-                        or (printed and cat.company_key(company) not in known)):
-                    record["thumb"] = thumbnail(path, mime)
-                records[key] = record
-                new.append(key)
-                errors_in_row = 0
-                print(f"Done {len(new)}: message {key}")
-                if len(new) % 10 == 0:
-                    save_state(tg, state, folder)
-            except Exception as error:
-                fails[key] = fails.get(key, 0) + 1
-                errors_in_row += 1
-                print(f"Message {key} failed: {type(error).__name__}")
-            finally:
-                for leftover in folder.glob(f"msg{key}.*"):
-                    leftover.unlink()
+        for number, entity in enumerate(entities, 1):
+            seen = media = 0
+            for msg in tg.iter_messages(entity, reverse=True):
+                if len(new) >= max_files or time.time() > deadline or errors_in_row >= 5:
+                    break
+                seen += 1
+                media += bool(msg.file)
+                if not msg.file or msg.sticker or msg.gif or msg.noforwards:
+                    continue
+                mime = msg.file.mime_type or ""
+                if not (mime.startswith(("image/", "video/")) or mime == "application/pdf"):
+                    continue
+                sent = msg.fwd_from.date if msg.fwd_from else msg.date  # original date if forwarded
+                day = sent.astimezone(IST).date().isoformat()
+                key = f"{entity.id}_{msg.id}"  # message numbers repeat between groups
+                if not (start <= day <= end) or key in records or fails.get(key, 0) >= 3:
+                    continue
+                ext = (msg.file.ext or "").lower()
+                if not mime.startswith("video/") and ext not in cat.TYPES:
+                    continue
+                if (msg.file.size or 0) > 2_000_000_000:
+                    print(f"Message {key}: over 2 GB, skipped")
+                    continue
+                path = folder / f"msg{key}{ext or '.mp4'}"
+                try:
+                    tg.download_media(msg, file=str(path))
+                    record = analyse(gem, path, mime)
+                    record["day"] = day
+                    company = cat.clean(record.get("company"))
+                    printed = record.get("company_evidence") == "printed"
+                    known = {cat.company_key(cat.clean(r.get("company"))) for r in records.values() if r.get("thumb")}
+                    if (not company or record.get("category") in ("formula", "note", "other")
+                            or (printed and cat.company_key(company) not in known)):
+                        record["thumb"] = thumbnail(path, mime)
+                    records[key] = record
+                    new.append(key)
+                    errors_in_row = 0
+                    print(f"Done {len(new)}: message {key}")
+                    if len(new) % 10 == 0:
+                        save_state(tg, state, folder)
+                except Exception as error:
+                    fails[key] = fails.get(key, 0) + 1
+                    errors_in_row += 1
+                    print(f"Message {key} failed: {type(error).__name__}")
+                finally:
+                    for leftover in folder.glob(f"msg{key}.*"):
+                        leftover.unlink()
+            print(f"Group {number}: looked at {seen} messages, {media} with media")
 
         if not new:
             save_state(tg, state, folder)
