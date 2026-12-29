@@ -12,7 +12,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
 from PIL import Image
 
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+MODELS = None  # filled on the first request
 TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
          ".webp": "image/webp", ".heic": "image/heic", ".pdf": "application/pdf"}
 
@@ -61,22 +61,60 @@ def find_files(folder, start, end):
     return found
 
 
+class QuotaFinished(Exception):
+    pass
+
+
+def find_models(client):
+    """GEMINI_MODEL (comma separated) if set, else every Flash/Pro text model on this key."""
+    if os.environ.get("GEMINI_MODEL"):
+        return [m.strip() for m in os.environ["GEMINI_MODEL"].split(",")]
+    skip = ("image", "tts", "live", "audio", "embed", "omni", "robotics", "computer", "latest")
+    names = [m.name.split("/")[-1] for m in client.models.list()
+             if "generateContent" in (m.supported_actions or [])]
+    names = [n for n in names if n.startswith("gemini-") and ("flash" in n or "pro" in n)
+             and not any(word in n for word in skip)]
+
+    def rank(name):  # full Flash first, then Pro, then Lite; newest first
+        version = re.search(r"\d+(\.\d+)?", name)
+        group = 2 if "lite" in name else 1 if "pro" in name else 0
+        return (group, -float(version.group() if version else 0), name)
+
+    return sorted(names, key=rank)
+
+
 def ask(client, parts):
+    global MODELS
     from google.genai import types
-    for attempt in range(4):
-        try:
-            reply = client.models.generate_content(
-                model=MODEL, contents=parts,
-                config=types.GenerateContentConfig(response_mime_type="application/json"))
-            result = json.loads(reply.text)
-            if not isinstance(result, dict):
-                raise ValueError("unexpected reply format")
-            return result
-        except Exception as error:
-            if attempt == 3:
-                raise
-            print(f"  retrying: {error}")
-            time.sleep(15 * (attempt + 1))
+    if MODELS is None:
+        MODELS = find_models(client)
+        print("Models to use: " + ", ".join(MODELS))
+    last = None
+    for model in list(MODELS):
+        for attempt in range(3):
+            try:
+                reply = client.models.generate_content(
+                    model=model, contents=parts,
+                    config=types.GenerateContentConfig(response_mime_type="application/json"))
+                result = json.loads(reply.text)
+                if not isinstance(result, dict):
+                    raise ValueError("unexpected reply format")
+                return result
+            except Exception as error:
+                code, text = getattr(error, "code", None), str(error).lower()
+                used_up = code == 429 and ("per day" in text or "perday" in text or "limit: 0," in text)
+                if used_up or code == 404:
+                    print(f"  {model}: {'daily limit reached' if used_up else 'not available'}")
+                    MODELS.remove(model)
+                    break
+                last = error
+                if code == 400:
+                    break
+                if attempt < 2:
+                    time.sleep(20 * (attempt + 1))
+    if not MODELS:
+        raise QuotaFinished("Every model has used its limit for today")
+    raise last
 
 
 def file_part(path):
@@ -269,6 +307,9 @@ def main():
             record = extract(client, path, cache)
             record.update(path=path, day=day)
             records.append(record)
+        except QuotaFinished as error:
+            print(f"  {error}. Run again tomorrow.")
+            break
         except Exception as error:
             print(f"  FAILED: {error}")
             failed.append(path.name)

@@ -92,12 +92,12 @@ def main():
             raise SystemExit("This group restricts saving content. Ask the admin to allow it.")
         state = load_state(tg, folder)
         records, fails = state["records"], state["fails"]
-        new, errors_in_row = [], 0
+        new, errors_in_row, out_of_quota = [], 0, False
 
         for number, entity in enumerate(entities, 1):
             seen = media = 0
             for msg in tg.iter_messages(entity, reverse=True):
-                if len(new) >= max_files or time.time() > deadline or errors_in_row >= 5:
+                if len(new) >= max_files or time.time() > deadline or errors_in_row >= 5 or out_of_quota:
                     break
                 seen += 1
                 media += bool(msg.file)
@@ -134,6 +134,9 @@ def main():
                     print(f"Done {len(new)}: message {key}")
                     if len(new) % 10 == 0:
                         save_state(tg, state, folder)
+                except cat.QuotaFinished as error:
+                    print(f"{error}. The next run continues from here.")
+                    out_of_quota = True
                 except Exception as error:
                     fails[key] = fails.get(key, 0) + 1
                     errors_in_row += 1
